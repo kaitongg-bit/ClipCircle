@@ -59,6 +59,8 @@ tccutil reset ScreenCapture com.local.miaojie.clipcircle
 
 **关于签名**：macOS 把屏幕录制权限记在代码签名身份上。用临时签名（ad-hoc）的话，每次重新编译哈希都变，系统会当成新 App、权限作废。所以 `build.sh` 会优先用本机的 `Apple Development` 证书签名，身份固定，重编译不用反复授权；没有证书才退回 ad-hoc。
 
+> **用 AI agent 部署的看这里**：把 [AGENTS.md](AGENTS.md) 丢给你的 agent。里面写清楚了哪一步必须由你亲手点（授权无法被脚本或 agent 替代）、agent 该怎么验证装好了、以及改代码前不能破坏什么。
+
 ## 使用
 
 | 操作 | 效果 |
