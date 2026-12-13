@@ -71,7 +71,15 @@ tccutil reset ScreenCapture com.local.miaojie.clipcircle
 | Right-click the dot / menu-bar ⏺ | Duration, region, save folder, pause, launch at login |
 | Drag the dot | Reposition (remembered) |
 
-Clips land in `~/Movies/高光片段/` by default, named after the save time (`片段 2026-12-12 18.30.12.mp4`). The toast at the bottom of the screen is clickable and opens the file.
+### Where clips go
+
+- Default folder: **`~/Movies/高光片段/`** (inside your Movies folder). Created automatically on the first save.
+- The filename is the save timestamp: `片段 2026-12-12 18.30.12.mp4`. Saving twice in the same second appends `-2`, so nothing is ever overwritten.
+- **Change it**: right-click the dot → "更改保存位置…" and pick a folder (you can create one in the panel). Only affects future clips; existing files stay put.
+- **Open it**: right-click → "打开保存文件夹", or click the toast that appears after saving to open that specific clip.
+- Nothing is cleaned up automatically — 3–9 MB per 10 seconds, roughly 20–55 MB per minute of full-motion footage.
+- Two gotchas: don't pick iCloud Drive or any synced folder (private clips would be uploaded); and if you pick Desktop, Documents, Downloads or an external volume, macOS will ask once for file access — just allow it.
+
 
 End-user manual (Chinese): [使用说明.md](使用说明.md).
 
