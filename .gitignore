@@ -5,3 +5,5 @@ clipcircle
 *.mp4
 *.png
 .DS_Store
+build/
+!icon/AppIcon.png

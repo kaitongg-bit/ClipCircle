@@ -1,3 +1,5 @@
+<img src="icon/AppIcon.png" width="88" alt="秒截 ClipCircle">
+
 # 秒截 · ClipCircle
 
 **中文** | [English](README.en.md)
