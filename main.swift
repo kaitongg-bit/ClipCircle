@@ -85,7 +85,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
 
     static let shared = Recorder()
 
-    enum State { case idle, running, paused, denied, saving }
+    enum State { case idle, starting, running, paused, denied, saving }
     private(set) var state: State = .idle { didSet { DispatchQueue.main.async { self.onState?(self.state) } } }
     var onState: ((State) -> Void)?
 
@@ -98,18 +98,43 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private let saveQueue = DispatchQueue(label: "clip.save", qos: .userInitiated)
     private let ringLock = NSLock()
     private var lastAudioCount = 0
+    private var isStarting = false
+    /// 最后一次拿到编码帧的时刻（秒，单调时钟）。用来区分"流还活着"和"流悄悄死了"
+    private(set) var lastFrameAt = ProcessInfo.processInfo.systemUptime
     private var audioTotal = 0
 
     // MARK: 启停
 
     func startIfNeeded() {
-        guard state != .running && state != .saving else { return }
+        guard state != .running, state != .saving, state != .starting, !isStarting else { return }
         Task { await self.start() }
     }
 
+    /// 给 async 调用加超时：SCShareableContent / startCapture 在息屏或锁屏后可能永久不返回
+    private func withTimeout<T>(_ seconds: Double, _ op: @escaping () async throws -> T) async throws -> T {
+        try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask { try await op() }
+            group.addTask {
+                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                throw NSError(domain: "clip", code: 8,
+                              userInfo: [NSLocalizedDescriptionKey: "系统捕获服务没有响应（超过 \(Int(seconds)) 秒）"])
+            }
+            let result = try await group.next()!
+            group.cancelAll()
+            return result
+        }
+    }
+
     private func start() async {
+        guard !isStarting else { return }
+        isStarting = true
+        state = .starting
+        defer { isStarting = false }
+
         do {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            let content = try await withTimeout(8) {
+                try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            }
             guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first else {
                 throw NSError(domain: "clip", code: 1, userInfo: [NSLocalizedDescriptionKey: "找不到可捕获的显示器"])
             }
@@ -149,9 +174,10 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
             if #available(macOS 13.0, *) {
                 try? s.addStreamOutput(self, type: .audio, sampleHandlerQueue: captureQueue)
             }
-            try await s.startCapture()
+            try await withTimeout(8) { try await s.startCapture() }
 
             stream = s
+            lastFrameAt = ProcessInfo.processInfo.systemUptime
             state = .running
             NSLog("[ClipCircle] capture started \(cfg.width)x\(cfg.height)")
         } catch {
@@ -255,6 +281,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     private func appendVideo(_ sb: CMSampleBuffer) {
+        lastFrameAt = ProcessInfo.processInfo.systemUptime
         let keep = Settings.bufferSeconds + 1.5
         ringLock.lock()
         videoRing.append(sb)
@@ -348,6 +375,22 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     // MARK: 保存
+
+    /// 距上一帧过去多少秒
+    var frameAge: Double { ProcessInfo.processInfo.systemUptime - lastFrameAt }
+
+    var bufferIsEmpty: Bool {
+        ringLock.lock(); let n = videoRing.count; ringLock.unlock()
+        return n < 5
+    }
+
+    /// 息屏或锁屏时 macOS 会悄悄掐掉捕获，此时"还活着"不等于"还能录"
+    static var displayUnavailable: Bool {
+        if CGDisplayIsAsleep(CGMainDisplayID()) != 0 { return true }
+        if let d = CGSessionCopyCurrentDictionary() as? [String: Any],
+           let locked = d["CGSSessionScreenIsLocked"] as? Bool, locked { return true }
+        return false
+    }
 
     var bufferInfo: String {
         ringLock.lock(); let n = videoRing.count
@@ -464,7 +507,11 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
             writer.endSession(atSourceTime: CMTime(seconds: endPts, preferredTimescale: 600))
             let sem = DispatchSemaphore(value: 0)
             writer.finishWriting { sem.signal() }
-            sem.wait()
+            if sem.wait(timeout: .now() + 20) == .timedOut {
+                NSLog("[ClipCircle] 导出超时，取消本次写入")
+                writer.cancelWriting()
+                throw NSError(domain: "clip", code: 9, userInfo: [NSLocalizedDescriptionKey: "导出超时"])
+            }
             if writer.status != .completed {
                 throw writer.error ?? NSError(domain: "clip", code: 7, userInfo: [NSLocalizedDescriptionKey: "导出失败"])
             }
@@ -607,6 +654,7 @@ final class BubbleView: NSView {
         let ringColor: NSColor
         switch state {
         case .saving: ringColor = NSColor.systemGreen
+        case .starting: ringColor = NSColor.systemYellow
         case .paused: ringColor = NSColor.systemGray
         case .denied: ringColor = NSColor.systemOrange
         default: ringColor = NSColor.white.withAlphaComponent(0.9)
@@ -621,6 +669,9 @@ final class BubbleView: NSView {
         case .saving:
             NSColor.systemGreen.setFill()
             NSBezierPath(ovalIn: circle.insetBy(dx: circle.width * 0.26, dy: circle.width * 0.26)).fill()
+        case .starting:
+            NSColor.systemYellow.withAlphaComponent(0.9).setFill()
+            NSBezierPath(ovalIn: circle.insetBy(dx: circle.width * 0.3, dy: circle.width * 0.3)).fill()
         case .paused, .denied:
             let c = circle.insetBy(dx: circle.width * 0.3, dy: circle.width * 0.3)
             NSColor.white.withAlphaComponent(0.8).setFill()
@@ -857,6 +908,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var bubble: BubbleController!
     var hotKey: HotKey!
     var statusItem: NSStatusItem?
+    var healthTimer: Timer?
     let recorder = Recorder.shared
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -874,6 +926,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         buildStatusItem()
         recorder.startIfNeeded()
+        installRecoveryObservers()
 
         if ProcessInfo.processInfo.environment["CLIP_TEST"] != nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 13) {
@@ -888,6 +941,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     exit(0)
                 }
             }
+        }
+    }
+
+    /// 息屏、睡眠、锁屏都会让系统悄悄掐掉捕获流；醒来/解锁后必须重建，否则永远不会再送帧
+    private func installRecoveryObservers() {
+        let ws = NSWorkspace.shared.notificationCenter
+        ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.revive("系统唤醒")
+        }
+        ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.revive("显示器唤醒")
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                                         object: nil, queue: .main) { [weak self] _ in
+            self?.revive("显示器配置变化")
+        }
+        DistributedNotificationCenter.default().addObserver(forName: NSNotification.Name("com.apple.screenIsUnlocked"),
+                                                            object: nil, queue: .main) { [weak self] _ in
+            self?.revive("解锁")
+        }
+
+        // 兜底：醒着、没锁屏，却三分钟没一帧，说明流已经死了
+        healthTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if self.recorder.state == .running, self.recorder.frameAge > 180, !Recorder.displayUnavailable {
+                NSLog("[ClipCircle] 超过 180 秒没有画面，自动重建捕获")
+                self.recorder.restart()
+            }
+        }
+        RunLoop.main.add(healthTimer!, forMode: .common)
+    }
+
+    private func revive(_ why: String) {
+        guard recorder.state == .running || recorder.state == .idle else { return }
+        NSLog("[ClipCircle] \(why)：重建捕获")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self else { return }
+            guard self.recorder.state == .running || self.recorder.state == .idle else { return }
+            self.recorder.restart()
         }
     }
 
@@ -961,14 +1053,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func saveNow() {
         guard recorder.state == .running else {
-            if recorder.state == .denied {
+            switch recorder.state {
+            case .denied:
                 Toast.show("还没有屏幕录制权限，去系统设置里打开吧")
                 openScreenRecordingSettings()
-            } else if recorder.state == .paused {
+            case .paused:
                 Toast.show("捕获已暂停，右键小圆点选择“开始捕获”")
-            } else {
-                Toast.show("正在准备捕获，稍等 2 秒再按一次")
+            case .saving:
+                Toast.show("正在写入上一段，稍等一下")
+            case .starting:
+                Toast.show("正在重启捕获，1 秒后再按一次")
+            case .idle:
+                Toast.show("捕获已中断，正在重启，1 秒后再按一次")
+                recorder.startIfNeeded()
+            case .running:
+                break
             }
+            return
+        }
+        // 流还"在跑"但很久没给过帧，说明它悄悄死了（息屏/锁屏后常见）
+        let stale = recorder.frameAge > 30
+        if recorder.bufferIsEmpty || (stale && Recorder.displayUnavailable) {
+            recorder.restart()
+            Toast.show("捕获已中断，正在重启，1 秒后再按一次")
             return
         }
         bubble.setState(.saving)

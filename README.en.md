@@ -99,6 +99,8 @@ The encoding runs on the hardware encoder, so the cost stays flat as resolution 
 
 ## Known limitations
 
+- After display sleep, system sleep or screen lock, macOS silently kills the capture stream. The app rebuilds it automatically (about 1–2 s after wake); if a press says "restarting capture", press again a second later.
+
 - **HDCP content records black.** Netflix, Apple TV+, Disney+ and friends simply don't give up the pixels. Every screen recorder behaves the same way.
 - It records a **display** (or a rectangular region of one), not a specific window.
 - A completely static screen produces no frames (ScreenCaptureKit idles); recording resumes as soon as something changes. Paused video therefore costs nothing.

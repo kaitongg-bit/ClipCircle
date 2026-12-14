@@ -101,3 +101,16 @@ macOS 把屏幕录制权限记在**代码签名身份**上。
 1. **系统音频 buffer 必须深拷贝**（`Recorder.deepCopy`）。直接把 `SCStream` 给的音频 `CMSampleBuffer` 攒在数组里，约 1.2 秒后系统就不再送音频了——因为没有把 buffer 归还。视频帧没这个问题（它们立刻被编码掉了）。
 2. **音频 timing 的 `duration` 是每采样帧的时长**（`Recorder.deepCopy` 里除以 `frameCount`）。系统给的是整段时长，直接塞进去会让时长乘上帧数（960 倍），AAC 编码随即卡死。
 3. **两个 `AVAssetWriterInput` 要用 `requestMediaDataWhenReady` 各自拉取**（`Feeder`）。在一个循环里死等 `isReadyForMoreMediaData` 再按时间戳交替 append，写入器会等另一条轨，最后几个帧永远写不进去。
+## 掉线自愈（v1.1 加的，别删）
+
+息屏、睡眠、锁屏、换显示器之后，macOS 会**悄悄**掐掉 `SCStream`：不抛错、不回调、日志里什么都没有，`state` 还停在 `.running`，但再也不送帧。用户看到的现象就是按热键只弹「正在准备捕获，稍等 2 秒再按一次」，按多少次都不成功。
+
+现在有四道保险：
+
+1. `withTimeout(8)` 包住 `SCShareableContent` 和 `startCapture()`。这两个 async 调用在息屏后可能**永不返回**，没有超时就会永久卡住，而且拿不到任何日志。
+2. 监听 `didWake` / `screensDidWake` / `com.apple.screenIsUnlocked` / `didChangeScreenParameters`，醒来或解锁 1.5 秒后调用 `restart()` 重建流。
+3. 60 秒一次的健康检查：醒着、没锁屏，却 180 秒没收到一帧 → 重建。
+4. 按热键时如果缓冲是空的，或屏幕不可用且帧龄超过 30 秒 → 当场重启并明确告诉用户「等 1 秒再按」，而不是只弹一句提示就完事。
+5. `finishWriting` 有 20 秒超时。否则一次导出卡住会让 `state` 永远停在 `.saving`，之后所有按键都落进「准备捕获」分支。
+
+判断屏幕是否可用要用 `CGDisplayIsAsleep` + `CGSessionCopyCurrentDictionary()["CGSSessionScreenIsLocked"]`，**不要**只看 `frameAge`——画面完全静止时本来就一帧不产，误判会白清空缓冲区。
