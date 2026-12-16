@@ -114,3 +114,12 @@ macOS 把屏幕录制权限记在**代码签名身份**上。
 5. `finishWriting` 有 20 秒超时。否则一次导出卡住会让 `state` 永远停在 `.saving`，之后所有按键都落进「准备捕获」分支。
 
 判断屏幕是否可用要用 `CGDisplayIsAsleep` + `CGSessionCopyCurrentDictionary()["CGSSessionScreenIsLocked"]`，**不要**只看 `frameAge`——画面完全静止时本来就一帧不产，误判会白清空缓冲区。
+
+## 唤醒后不要弹权限框（v1.2）
+
+macOS 刚睡醒的一瞬间，`SCShareableContent` 往往返回**空的显示器列表**。别把它当成"没权限"——原来这里直接抛错，界面就弹出「需要屏幕录制权限」，用户每次合盖再打开都被吓一次。现在的处理：
+
+- 显示器列表为空时等 0.7 秒重试，最多 6 次（约 4 秒），仍为空才抛 `code 10`。
+- 只有 `-3801` / `-3802` / declined / not authorized 才算真没权限，并且**每次启动只弹一次**权限框。
+- 其余所有失败一律走 `scheduleQuietRetry()`：2s → 4s → 8s → 15s → 30s 退避，不弹窗、不 `activate` 抢焦点；成功启动后清零。
+- 唤醒通知会连发（`didWake` + `screensDidWake`），`revive()` 用 `reviveWorkItem` 去重，避免两条流互相打架。

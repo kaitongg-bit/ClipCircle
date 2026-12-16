@@ -132,11 +132,22 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
         defer { isStarting = false }
 
         do {
-            let content = try await withTimeout(8) {
-                try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            // 刚唤醒时 SCShareableContent 常常返回空的显示器列表——这是暂时的，不是没权限
+            var content: SCShareableContent?
+            for attempt in 0..<6 {
+                let c = try await withTimeout(8) {
+                    try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+                }
+                if !c.displays.isEmpty { content = c; break }
+                NSLog("[ClipCircle] 显示器列表为空，第 \(attempt + 1) 次等待")
+                if attempt < 5 { try? await Task.sleep(nanoseconds: 700_000_000) }
+            }
+            guard let content else {
+                throw NSError(domain: "clip", code: 10,
+                              userInfo: [NSLocalizedDescriptionKey: "系统还没报告任何显示器（刚唤醒时常见）"])
             }
             guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first else {
-                throw NSError(domain: "clip", code: 1, userInfo: [NSLocalizedDescriptionKey: "找不到可捕获的显示器"])
+                throw NSError(domain: "clip", code: 10, userInfo: [NSLocalizedDescriptionKey: "系统还没报告任何显示器"])
             }
 
             let myBundle = Bundle.main.bundleIdentifier
@@ -179,6 +190,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
             stream = s
             lastFrameAt = ProcessInfo.processInfo.systemUptime
             state = .running
+            DispatchQueue.main.async { self.onStarted?() }
             NSLog("[ClipCircle] capture started \(cfg.width)x\(cfg.height)")
         } catch {
             NSLog("[ClipCircle] start failed: \(error)")
@@ -189,6 +201,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     var onStartError: ((Error) -> Void)?
+    var onStarted: (() -> Void)?
 
     func stop() {
         let s = stream
@@ -909,6 +922,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var hotKey: HotKey!
     var statusItem: NSStatusItem?
     var healthTimer: Timer?
+    var quietRetryWorkItem: DispatchWorkItem?
+    var reviveWorkItem: DispatchWorkItem?
+    var quietRetryCount = 0
+    var hasShownPermissionAlert = false
     let recorder = Recorder.shared
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -919,6 +936,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         recorder.onState = { [weak self] state in self?.bubble.setState(state) }
         recorder.onStartError = { [weak self] error in self?.handleStartError(error) }
+        recorder.onStarted = { [weak self] in self?.resetRetryBackoff() }
 
         hotKey = HotKey()
         hotKey.action = { [weak self] in self?.saveNow() }
@@ -975,12 +993,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func revive(_ why: String) {
         guard recorder.state == .running || recorder.state == .idle else { return }
+        guard reviveWorkItem == nil else { return }   // 唤醒通知会连发两三条，只认一条
         NSLog("[ClipCircle] \(why)：重建捕获")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+        let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
+            self.reviveWorkItem = nil
             guard self.recorder.state == .running || self.recorder.state == .idle else { return }
             self.recorder.restart()
         }
+        reviveWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: item)
     }
 
     private func buildMenu() {
@@ -1190,13 +1212,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func handleStartError(_ error: Error) {
         NSLog("[ClipCircle] error: \(error)")
-        let alert = NSAlert()
-        alert.messageText = "需要屏幕录制权限"
-        alert.informativeText = "请在「系统设置 › 隐私与安全性 › 屏幕录制」中勾选“秒截”，然后重新打开本 App。\n\n\(error.localizedDescription)"
-        alert.addButton(withTitle: "打开设置")
-        alert.addButton(withTitle: "稍后")
-        NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertFirstButtonReturn { openScreenRecordingSettings() }
+        let ns = error as NSError
+        let denied = ns.code == -3801 || ns.code == -3802
+            || String(describing: error).localizedCaseInsensitiveContains("declined")
+            || String(describing: error).localizedCaseInsensitiveContains("not authorized")
+
+        if denied {
+            // 真的没权限。一次启动只提示一次，之后用户自己处理，不再反复弹
+            guard !hasShownPermissionAlert else { return }
+            hasShownPermissionAlert = true
+            let alert = NSAlert()
+            alert.messageText = "需要屏幕录制权限"
+            alert.informativeText = "请在「系统设置 › 隐私与安全性 › 屏幕录制」中勾选“秒截”，然后重新打开本 App。"
+            alert.addButton(withTitle: "打开设置")
+            alert.addButton(withTitle: "稍后")
+            if alert.runModal() == .alertFirstButtonReturn { openScreenRecordingSettings() }
+            return
+        }
+
+        // 其余都是暂时的（刚唤醒、显示器还没就绪、系统服务忙）：静默退避重试，不弹窗、不抢焦点
+        scheduleQuietRetry()
+    }
+
+    fileprivate func resetRetryBackoff() {
+        quietRetryCount = 0
+        quietRetryWorkItem?.cancel()
+        quietRetryWorkItem = nil
+    }
+
+    /// 失败后的静默重试：2s → 4s → 8s → 15s → 30s，成功即清零
+    private func scheduleQuietRetry() {
+        guard recorder.state != .paused else { return }
+        guard quietRetryWorkItem == nil else { return }
+        let delay = min(30.0, 2.0 * pow(2.0, Double(quietRetryCount)))
+        quietRetryCount += 1
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.quietRetryWorkItem = nil
+            if self.recorder.state != .running { self.recorder.startIfNeeded() }
+        }
+        quietRetryWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
     }
 }
 
